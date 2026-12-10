@@ -18,22 +18,26 @@
 - **多线路容灾**：聚合多线路播放源，某条线路失效自动切换，保证前端始终可播。
 - **零门槛上手**：下载 → 上传 → 启用，三步完成，不用改代码、不用额外数据库。
 
-## 快速开始
+## 安装
 
-1. 从本仓库下载最新加密发布包 `Qinglian_vX.X.X_encrypted.zip`。
-2. 苹果CMS V10 后台 → 插件 → 上传并启用。
-3. 打开插件后台，选择资源专区、绑定分类、设置定时任务，即可自动采集。
+1. 在 [Releases](https://github.com/ydalzcynebr520/qinglian-plugin/releases) 下载最新发布包。
+2. 解压后将插件目录上传到苹果CMS V10 的 `addons/` 目录。
+3. 到后台「插件」中启用，进入插件后台设置资源专区、分类绑定与定时任务即可。
 
 > 详细教程与安装部署文档见官方授权站：<https://www.qlcj.pro/>
 
-## 加密发布包结构
+## 目录结构
 
 ```
-Qinglian_v1.0.0_encrypted.zip
+qinglian-plugin/
 ├── README.md
-└── Qinglian/
-    ├── manifest.json        # 版本号、文件清单与 MD5 校验信息
-    └── ...                  # 加密后的插件本体
+└── Qinglian/               # 插件目录
+    ├── manifest.json       # 版本与文件清单
+    ├── controller/         # 控制器
+    ├── service/            # 服务层
+    ├── view/               # 视图
+    ├── assets/             # 静态资源
+    └── python/             # Python 批量采集
 ```
 
 ## 免责声明
