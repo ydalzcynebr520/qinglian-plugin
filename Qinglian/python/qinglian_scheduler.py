@@ -23,7 +23,8 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlencode, urlparse
 
 try:
@@ -44,6 +45,7 @@ class Task:
         self.remote_type_id = remote_type_id
         self.remote_type_name = remote_type_name
         self.page = 1
+        self.processed = 0
 
     @property
     def source_id(self) -> int:
@@ -72,16 +74,17 @@ class SourceRateLimiter:
                 self._locks[source_id] = threading.Lock()
             return self._locks[source_id]
 
-    def wait(self, source_id: int, interval: float) -> None:
-        interval = max(0.0, float(interval))
-        lock = self._lock_for(source_id)
-        with lock:
-            now = time.monotonic()
-            last = self._last.get(source_id, 0.0)
-            delay = interval - (now - last)
-            if last > 0 and delay > 0:
-                time.sleep(delay)
+    @contextmanager
+    def request(self, source_id: int, interval: float) -> Iterator[None]:
+        """按两次请求的开始时间限速，直到本次 GET 完成才释放单站锁。"""
+        with self._lock_for(source_id):
+            last = self._last.get(source_id)
+            if last is not None:
+                delay = interval - (time.monotonic() - last)
+                if delay > 0:
+                    time.sleep(delay)
             self._last[source_id] = time.monotonic()
+            yield
 
 
 class Scheduler:
@@ -96,7 +99,7 @@ class Scheduler:
         self.default_interval = max(1.0, min(10.0, self.default_interval))
         window_arg = int(getattr(args, "window_hours", -1))
         if window_arg >= 0:
-            self.window_hours: Optional[int] = window_arg if window_arg > 0 else None
+            self.window_hours: Optional[int] = min(168, window_arg) if window_arg > 0 else None
         elif "window_hours" in config:
             raw = config.get("window_hours")
             self.window_hours = None if raw in (None, "", 0, "0") else max(1, min(168, int(raw)))
@@ -104,12 +107,15 @@ class Scheduler:
             self.window_hours = None
         else:
             raw = int(config.get("hours", 24) or 0)
-            self.window_hours = raw if raw > 0 else None
+            self.window_hours = min(168, raw) if raw > 0 else None
         self.max_items = max(1, min(20000, int(getattr(args, "max_items", 0) or config.get("max_items", 500))))
         if self.window_hours is not None:
             self.max_items = 0
         self.batch_size = max(10, min(50, int(getattr(args, "batch_size", 0) or config.get("batch_size", 20))))
-        self.batch_interval = max(0.0, min(5.0, float(getattr(args, "batch_interval", 0.0) or config.get("batch_interval", 1))))
+        batch_interval = getattr(args, "batch_interval", None)
+        if batch_interval is None:
+            batch_interval = config.get("batch_interval", 1)
+        self.batch_interval = max(0.0, min(5.0, float(batch_interval)))
         self.limiter = SourceRateLimiter()
         self._session_local = threading.local()
 
@@ -164,7 +170,7 @@ class Scheduler:
             raise ValueError("资源站 primary_url/api_base 为空")
         parsed = urlparse(base)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"资源站地址不是 http/https：{base}")
+            raise ValueError("资源站地址必须是完整的 http/https 地址")
         if "/api.php/provide/vod" not in base:
             base = base + "/api.php/provide/vod/"
         query: Dict[str, Any] = {
@@ -183,27 +189,33 @@ class Scheduler:
         return base + separator + urlencode(query)
 
     def fetch(self, task: Task) -> requests.Response:
-        interval = float(task.source.get("request_interval", task.source.get("interval_seconds", self.default_interval)) or self.default_interval)
+        source_interval = task.source.get("request_interval", task.source.get("interval_seconds"))
+        interval = float(self.args.interval or source_interval or self.default_interval)
         interval = max(1.0, min(10.0, interval))
-        self.limiter.wait(task.source_id, interval)
         url = self.provide_url(task.source, task.remote_type_id, task.page)
-        last_error: Optional[Exception] = None
-        for attempt in range(1, 3):
+        for attempt in (1, 2):
             try:
-                response = self.session().get(url, timeout=self.timeout)
-                if response.status_code >= 400:
-                    raise requests.HTTPError(f"HTTP {response.status_code}")
-                encoding = (response.encoding or "").lower()
-                if encoding in ("", "iso-8859-1", "ascii"):
-                    response.encoding = response.apparent_encoding or "utf-8"
-                if not response.text or not response.text.strip():
-                    raise ValueError("响应为空")
-                return response
-            except Exception as exc:  # noqa: BLE001 - 网络异常统一重试
-                last_error = exc
-                if attempt < 2:
-                    time.sleep(1.0)
-        raise RuntimeError(f"抓取失败：{last_error}")
+                with self.limiter.request(task.source_id, interval):
+                    response = self.session().get(url, timeout=self.timeout)
+            except requests.exceptions.SSLError as exc:
+                raise RuntimeError("抓取失败：TLS 连接错误") from exc
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as exc:
+                reason = type(exc).__name__
+            else:
+                if response.status_code in (408, 429, 500, 502, 503, 504):
+                    reason = f"HTTP {response.status_code}"
+                elif not 200 <= response.status_code < 300:
+                    raise RuntimeError(f"抓取失败：HTTP {response.status_code}")
+                else:
+                    if (response.encoding or "").lower() in ("", "iso-8859-1", "ascii"):
+                        response.encoding = response.apparent_encoding or "utf-8"
+                    if response.text.strip():
+                        return response
+                    reason = "响应为空"
+            if attempt == 1:
+                LOG.warning("任务 %s 第 %s 页抓取失败（%s），将重试一次", task.key, task.page, reason)
+                time.sleep(1.0)
+        raise RuntimeError(f"抓取失败：{reason}")
 
     def post(self, task: Task, payload: str) -> Dict[str, Any]:
         if not self.ingest_url:
@@ -211,6 +223,10 @@ class Scheduler:
         token = str(task.source.get("ingest_token", "")).strip()
         if not token:
             raise ValueError("资源站 %s 缺少 ingest_token，请重新下载配置" % task.source_id)
+        # PHP 按单次 POST 计数。全量任务每页只允许处理该分类的剩余额度。
+        remaining = self.max_items - task.processed if self.max_items else 0
+        if self.max_items and remaining <= 0:
+            raise ValueError("已达最大采集条数")
         body = {
             "source_id": task.source_id,
             "remote_type_id": task.remote_type_id,
@@ -218,7 +234,7 @@ class Scheduler:
             "format": "auto",
             "h": self.window_hours or 0,
             "window_hours": "" if self.window_hours is None else self.window_hours,
-            "max_items": self.max_items if self.window_hours is None else 0,
+            "max_items": remaining,
             "batch_size": self.batch_size,
             "payload": payload,
         }
@@ -226,14 +242,39 @@ class Scheduler:
             "Content-Type": "application/json; charset=utf-8",
             "X-Qinglian-Token": token,
         }
-        response = self.session().post(self.ingest_url, json=body, headers=headers, timeout=max(10.0, self.timeout + 5))
+        try:
+            response = self.session().post(self.ingest_url, json=body, headers=headers, timeout=max(10.0, self.timeout + 5))
+        except requests.RequestException as exc:
+            # PHP 可能已经写入，不能把响应超时当作未执行而重放。
+            raise RuntimeError(f"入库请求失败（{type(exc).__name__}），请核对入库记录") from exc
         try:
             data = response.json()
         except ValueError as exc:
             raise RuntimeError(f"入库接口返回非 JSON：HTTP {response.status_code}") from exc
-        if response.status_code != 200 or int(data.get("code", 0)) != 1:
+        if not isinstance(data, dict):
+            raise RuntimeError("入库接口未返回 JSON 对象")
+        if response.status_code != 200 or str(data.get("code")) != "1":
             raise RuntimeError(f"入库失败：HTTP {response.status_code} {data.get('msg', '')}")
         return data
+
+    def _page_counts(self, task: Task, data: Dict[str, Any]) -> Dict[str, int]:
+        """兼容旧接口的数字字符串和缺省 processed，避免把异常回执当成空页。"""
+        stats = data.get("data")
+        if not isinstance(stats, dict) or "fetched" not in stats:
+            raise RuntimeError("入库接口缺少本页统计")
+        counts: Dict[str, int] = {}
+        for key in ("fetched", "processed", "inserted", "updated", "skipped", "failed"):
+            value = stats.get(key, stats["fetched"] if key == "processed" else 0)
+            if not str(value).isdecimal():
+                raise RuntimeError(f"入库统计 {key} 必须是非负整数")
+            counts[key] = int(value)
+        processed = counts["processed"]
+        counted = sum(counts[key] for key in ("inserted", "updated", "skipped", "failed"))
+        if counted > processed or processed > counts["fetched"] or (counts["fetched"] and not processed):
+            raise RuntimeError("入库统计与抓取条数不符")
+        if self.max_items and task.processed + processed > self.max_items:
+            raise RuntimeError("入库统计与抓取条数或本页限额不符")
+        return counts
 
     def run_once(self) -> Dict[str, Any]:
         tasks = self.build_tasks()
@@ -258,7 +299,9 @@ class Scheduler:
                         ok += 1
                     else:
                         failed += 1
-                        errors.append(result.get("error", ""))
+                        error = f"{task.key}: {result['error']}"
+                        errors.append(error)
+                        LOG.error("任务失败 %s", error)
                 except Exception as exc:  # noqa: BLE001
                     failed += 1
                     errors.append(f"{task.key}: {exc}")
@@ -276,7 +319,6 @@ class Scheduler:
         }
 
     def _run_task(self, task: Task) -> Dict[str, Any]:
-        processed = 0
         inserted = 0
         skipped = 0
         failed = 0
@@ -295,55 +337,51 @@ class Scheduler:
                         task.page, response.status_code, len(payload),
                     )
                     return {"ok": True, "task": task.key, "bytes": len(payload), "pages": 1, "stop_reason": "dry_run"}
-                data = self.post(task, payload)
-                stats = data.get("data", {})
+                stats = self._page_counts(task, self.post(task, payload))
                 pages += 1
-                fetched = int(stats.get("fetched", 0) or 0)
-                page_processed = int(stats.get("processed", fetched) or 0)
-                inserted += int(stats.get("inserted", 0) or 0)
-                skipped += int(stats.get("skipped", 0) or 0)
-                failed += int(stats.get("failed", 0) or 0)
-                processed += page_processed
+                fetched = stats["fetched"]
+                inserted += stats["inserted"]
+                skipped += stats["skipped"]
+                failed += stats["failed"]
+                task.processed += stats["processed"]
 
                 LOG.info(
                     "%s 分类 %s 第 %s 页入库：抓取 %s，新增 %s，跳过 %s，失败 %s（累计 %s）",
                     task.source_name, task.remote_type_name or task.remote_type_id, task.page,
-                    fetched, stats.get("inserted", 0), stats.get("skipped", 0),
-                    stats.get("failed", 0), processed,
+                    fetched, stats["inserted"], stats["skipped"], stats["failed"], task.processed,
                 )
 
-                skipped_page = int(stats.get("skipped", 0) or 0)
                 if fetched == 0:
                     stop_reason = "empty_response"
                     break
-                if skipped_page == fetched and fetched < self.batch_size:
+                if stats["skipped"] == fetched and fetched < self.batch_size:
                     stop_reason = "all_duplicate"
                     break
-                if self.max_items > 0 and processed >= self.max_items:
+                if self.max_items > 0 and task.processed >= self.max_items:
                     stop_reason = "max_items_reached"
                     break
-                if page_processed == 0:
-                    stop_reason = "empty_response"
-                    break
-
                 if self.batch_interval > 0:
                     time.sleep(self.batch_interval)
                 task.page += 1
             else:
                 stop_reason = "page_limit"
 
-            return {
-                "ok": True,
+            result = {
+                "ok": failed == 0,
                 "task": task.key,
                 "pages": pages,
-                "processed": processed,
+                "processed": task.processed,
                 "inserted": inserted,
                 "skipped": skipped,
                 "failed": failed,
                 "stop_reason": stop_reason,
             }
+            if failed:
+                result["error"] = f"共 {failed} 条入库失败，请查看插件运行记录"
+            return result
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "task": task.key, "error": str(exc), "pages": pages}
+            message = type(exc).__name__ if isinstance(exc, requests.RequestException) else str(exc)
+            return {"ok": False, "task": task.key, "error": f"第 {task.page} 页：{message}", "pages": pages}
 
 
 def load_config(path: str) -> Dict[str, Any]:
@@ -375,10 +413,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="只抓取并打印，不 POST 入库")
     parser.add_argument("--threads", type=int, default=0, help="并发线程 1-2，默认读配置或 2")
     parser.add_argument("--interval", type=float, default=0, help="单站请求间隔秒，默认读配置或 2")
-    parser.add_argument("--window-hours", type=int, default=-1, help="更新窗口小时；0 表示不按时间过滤（必须配 max-items）")
-    parser.add_argument("--max-items", type=int, default=0, help="不按时间过滤时的最大采集条数，默认读配置或 500")
+    parser.add_argument("--window-hours", type=int, default=-1, help="更新窗口 1-168 小时，0 表示不按时间过滤")
+    parser.add_argument("--max-items", type=int, default=0, help="不限时间时每个资源站各分类的处理上限，默认读配置或 500")
     parser.add_argument("--batch-size", type=int, default=0, help="单批处理条数 10-50，默认读配置或 20")
-    parser.add_argument("--batch-interval", type=float, default=0, help="批次间隔秒 0-5，默认读配置或 1")
+    parser.add_argument("--batch-interval", type=float, default=None, help="批次间隔秒 0-5，默认读配置或 1")
     parser.add_argument("--source", default="", help="只跑某个资源站 ID")
     parser.add_argument("--type", default="", help="只跑某个远端分类 ID")
     parser.add_argument("--timeout", type=float, default=0, help="单请求超时秒，默认读配置或 10")
